@@ -10,6 +10,17 @@ from runpy import run_path
 HERE = Path(__file__).resolve().parent
 
 
+def micros(value):
+    return round(Decimal(value) * 1_000_000)
+
+
+def consecutive(db, first, last):
+    return db.execute("""SELECT count(*) FROM c a
+        JOIN c d ON d.tag=a.tag AND (d.t,d.id)>(a.t,a.id)
+        JOIN c z ON z.id=? AND (d.t,d.id)<(z.t,z.id)
+        WHERE a.id=?""", (last, first)).fetchone()[0] == 1
+
+
 def recount(data):
     db = sqlite3.connect(":memory:")
     db.execute("CREATE TABLE c(id INTEGER PRIMARY KEY, tag, role, t, finish, fifth)")
@@ -18,33 +29,31 @@ def recount(data):
     run_path(str(HERE.parent / "check_inputs.py"))["verify"]("S01/" + source.name, source)
     with source.open(encoding="utf-8-sig", newline="") as f:
         for i, r in enumerate(csv.DictReader(f), 2):
-            t = float(r["TsTo"])
-            gaps = [float(r["ICI%d" % k]) for k in range(1, int(r["nClicks"]))]
+            t = micros(r["TsTo"])
+            gaps = [micros(r["ICI%d" % k]) for k in range(1, int(r["nClicks"]))]
             db.execute("INSERT INTO c VALUES(?,?,?,?,?,?)", (i, r["REC"][:6], int(r["Whale"]),
-                       t, t + sum(gaps), round(t + sum(gaps[:4]), 6)))
+                       t, t + sum(gaps), t + sum(gaps[:4])))
     with (HERE.parent / "dive-events.csv").open(newline="") as f:
         db.executemany("INSERT INTO w VALUES(?,?)", ((int(r["dialogue_row"]), int(r["away"]))
                        for r in csv.DictReader(f)))
     db.executescript("""
-        CREATE VIEW x AS SELECT c.*, away, round(fifth-t,6)<0.5 AS fast,
+        CREATE VIEW x AS SELECT c.*, away, fifth-t<500000 AS fast,
             EXISTS(SELECT 1 FROM c b WHERE b.tag=c.tag AND b.role<>1
-                   AND b.t>=c.t-10 AND b.t<c.t) AS h,
+                   AND b.t>=c.t-10000000 AND b.t<c.t) AS h,
             EXISTS(SELECT 1 FROM c b WHERE b.tag=c.tag AND b.role<>1
-                   AND b.t>c.fifth AND b.t<=c.fifth+10) AS y
+                   AND b.t>c.fifth AND b.t<=c.fifth+10000000) AS y
         FROM c JOIN w USING(id);
     """)
     totals = db.execute("""SELECT count(*),sum(h=y),sum((h AND NOT fast)=y),
         sum(fast AND away AND y),sum(fast AND away) FROM x""").fetchone()
     assert totals == (45, 28, 27, 7, 19), totals
     chains = db.execute("""SELECT a.id,b.id,c.id FROM x a
-        JOIN c b ON a.tag=b.tag AND b.role<>1 AND b.t>=a.finish+0.15
-        JOIN c ON a.tag=c.tag AND c.role=1 AND c.t>=b.finish+0.15
-        WHERE a.away AND a.fast AND c.finish<=a.fifth+10 ORDER BY a.id""").fetchall()
+        JOIN c b ON a.tag=b.tag AND b.role<>1 AND b.t>=a.finish+150000
+        JOIN c ON a.tag=c.tag AND c.role=1 AND c.t>=b.finish+150000
+        WHERE a.away AND a.fast AND c.finish<=a.fifth+10000000 ORDER BY a.id""").fetchall()
     assert chains == [(1885, 1888, 1889), (2303, 2305, 2307),
                       (3130, 3132, 3133), (3290, 3292, 3293)], chains
-    direct = [a for a, b, c in chains if db.execute("""SELECT count(*) FROM x
-        JOIN c d ON d.tag=x.tag AND d.t>x.t WHERE x.id=? AND d.t<
-        (SELECT t FROM c WHERE id=?)""", (a, c)).fetchone()[0] == 1]
+    direct = [a for a, b, c in chains if consecutive(db, a, c)]
     assert not direct, direct
     print("Independent SQL: n, history, closing, B on fast-away, fast-away", totals)
     print("Raw ABA and consecutive subset:", chains, direct)
@@ -92,6 +101,21 @@ def labels(data):
         print("B intervals (s)", *(y-x for x, y in zip(times, times[1:])))
 
 
+def sql_boundaries():
+    assert sum(map(micros, ["0.1249996"] * 4)) == 500000
+    assert micros("0.0000005") == 0 and micros("0.0000015") == 2
+    db = sqlite3.connect(":memory:")
+    db.execute("CREATE TABLE c(id INTEGER PRIMARY KEY, tag, t)")
+    db.executemany("INSERT INTO c VALUES(?, 'tag', ?)",
+                   [(1, 0), (2, 0), (4, 800000), (6, 1600000), (7, 1600000)])
+    assert consecutive(db, 2, 6)
+    for line, onset in [(3, 0), (5, 1600000)]:
+        db.execute("INSERT INTO c VALUES(?, 'tag', ?)", (line, onset))
+        assert not consecutive(db, 2, 6)
+        db.execute("DELETE FROM c WHERE id=?", (line,))
+    db.close()
+
+
 def boundaries():
     scorer = run_path(str(HERE / "score.py"))
     call, predict, starts = (scorer[k] for k in ("Call", "predict", "starts"))
@@ -110,6 +134,7 @@ def boundaries():
 
 
 if __name__ == "__main__":
+    sql_boundaries()
     recount(Path(sys.argv[1]))
     boundaries()
     labels(Path(sys.argv[1]))
